@@ -27,7 +27,14 @@ use tokio_tungstenite::{connect_async, tungstenite};
 pub const WS_HOST:       &str = "next-ws.bale.ai";
 pub const WS_PATH:       &str = "/ws/";
 pub const PROTO_VERSION: i32  = 1;
-pub const API_VERSION:   i64  = 151_668;
+/// WS handshake api_version. Tracks the web bundle build number
+/// (same value as the `app_version` RPC header); override with
+/// `BALE_APP_VERSION`. Was 151668 in v2.1.2; live web bundle is
+/// 199482 (verified 2026-12-27) and the server echoes its own
+/// version in the handshake, which we compare strictly.
+pub fn api_version() -> i64 {
+    crate::grpc_web::app_version().parse().unwrap_or(199_482)
+}
 
 /// Per-RPC timeout. Matches the 30 s the Kotlin client uses; long
 /// enough that a slow Bale backend (a few seconds is common) still
@@ -86,7 +93,7 @@ pub type Notifier       = Arc<dyn Fn() + Send + Sync>;
 pub(crate) fn encode_handshake() -> Vec<u8> {
     let inner = ProtoWriter::new()
         .int32(1, PROTO_VERSION)
-        .int64(2, API_VERSION)
+        .int64(2, api_version())
         .build();
     ProtoWriter::new().bytes(3, &inner).build()
 }
@@ -162,7 +169,7 @@ pub(crate) fn decode_server_frame<'a>(reader: &mut ProtoReader<'a>) -> Result<Se
 }
 
 /// Parsed handshake response. Returned by [`decode_handshake`];
-/// the run loop compares against [`PROTO_VERSION`] / [`API_VERSION`]
+/// the run loop compares against [`PROTO_VERSION`] / [`api_version`]
 /// and fires `on_version_mismatch` on disagreement.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HandshakeBody {
@@ -1135,7 +1142,7 @@ pub(crate) fn handle_handshake_body(ws: &WsClient, body: &[u8]) -> HandshakeResu
         Ok(p)  => p,
         Err(_) => return HandshakeResult::Ok,    // best-effort; treat malformed as OK to keep going
     };
-    if parsed.proto_version != PROTO_VERSION || parsed.api_version != API_VERSION {
+    if parsed.proto_version != PROTO_VERSION || parsed.api_version != api_version() {
         return HandshakeResult::VersionMismatch {
             proto_version: parsed.proto_version,
             api_version:   parsed.api_version,
@@ -1286,7 +1293,7 @@ fn build_upgrade_request(token: &str) -> tungstenite::http::Request<()> {
         .header("Host",       WS_HOST)
         .header("Cookie",     format!("access_token={token}"))
         .header("Origin",     "https://web.bale.ai")
-        .header("User-Agent", "Mozilla/5.0")
+        .header("User-Agent", crate::grpc_web::USER_AGENT)
         .header("Upgrade",    "websocket")
         .header("Connection", "upgrade")
         .header("Sec-WebSocket-Version", "13")
@@ -1532,7 +1539,7 @@ async fn attempt_session(ws: &Arc<WsClient>, token: &str) -> SessionOutcome {
                             log::warn!(
                                 "WS version mismatch: server proto={proto_version} \
                                  api={api_version}, expected proto={PROTO_VERSION} \
-                                 api={API_VERSION}");
+                                 api={}", crate::ws::api_version());
                             version_mismatch_seen = true;
                         }
                     }
@@ -1649,7 +1656,7 @@ mod tests {
         let parsed = decode_handshake(inner).unwrap();
         assert_eq!(parsed, HandshakeBody {
             proto_version: PROTO_VERSION,
-            api_version:   API_VERSION,
+            api_version:   api_version(),
         });
     }
 
@@ -2330,7 +2337,7 @@ mod tests {
         let ws = WsClient::new();
         let body = ProtoWriter::new()
             .int32(1, PROTO_VERSION)
-            .int64(2, API_VERSION)
+            .int64(2, api_version())
             .build();
         assert_eq!(handle_handshake_body(&ws, &body), HandshakeResult::Ok);
         assert!(ws.is_ready());

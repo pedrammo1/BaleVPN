@@ -237,6 +237,9 @@ impl BaleAuth {
         let url = format!("https://{AUTH_HOST}/set-cookie/");
         let resp = self.http.get(&url)
             .header("Authorization", format!("Bearer {jwt}"))
+            .header("Origin", "https://web.bale.ai")
+            .header("Referer", "https://web.bale.ai/")
+            .header("User-Agent", grpc_web::USER_AGENT)
             .send()
             .await?;
         let status = resp.status();
