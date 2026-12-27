@@ -31,9 +31,18 @@ use reqwest::cookie::{CookieStore, Jar};
 pub const AUTH_HOST:     &str = "next-ws.bale.ai";
 const AUTH_APP_ID:       i32  = 4;
 const AUTH_API_KEY:      &str = "C28D46DC4C3A7A26564BFCC48B929086A95C93C98E789A19847BEE8627DE4E7D";
-const SENDCODE_SMS:      i32  = 3;
-const DEFAULT_LANGUAGE:  &str = "fa";
-const CLIENT_LABEL:      &str = "Bale Android";
+/// Web client sends AUTHSENDCODETYPE_DEFAULT (1), not SMS (3):
+/// verified in live web.bale.ai bundle 2026-12-27 (enum in module
+/// 79347; protocol docs agree). SMS (3) got an "update the app"
+/// SMS instead of a code.
+const SENDCODE_DEFAULT:  i32  = 1;
+/// Web deviceTitle is `${browser}_${version}, ${os}` lowercased,
+/// e.g. "chrome_131.0.0.0, linux" — not "Bale Android" (that
+/// contradicted app_id=4/Web and likely tripped version gating).
+const CLIENT_LABEL:      &str = "chrome_131.0.0.0, linux";
+/// StartPhoneAuthOptions the web client always sends:
+/// SUPPORT_TELEGRAM_GATEWAY=0, SIX_DIGIT_OTP=1 (field 10, packed).
+const AUTH_OPTIONS:      [u8; 2] = [0, 1];
 
 /// Outcome of `start_phone_auth`.
 #[derive(Debug, Clone)]
@@ -114,21 +123,7 @@ impl BaleAuth {
     /// through `submit_otp` / `submit_signup_name`, and a hint
     /// whether the phone is already registered.
     pub async fn start_phone_auth(&self, phone: &str) -> Result<StartResult, AuthError> {
-        let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
-        let digits_int = digits.parse::<i64>().unwrap_or(0);
-
-        let mut device_hash = vec![0u8; 16];
-        rand::thread_rng().fill_bytes(&mut device_hash);
-
-        let payload = ProtoWriter::new()
-            .int64 (1, digits_int)
-            .int32 (2, AUTH_APP_ID)
-            .string(3, AUTH_API_KEY)
-            .bytes (4, &device_hash)
-            .string(5, CLIENT_LABEL)
-            .string(7, DEFAULT_LANGUAGE)
-            .int32 (9, SENDCODE_SMS)
-            .build();
+        let payload = build_start_phone_auth_payload(phone, &device_id());
 
         let resp = grpc_web::call(
             &self.http, AUTH_HOST,
@@ -266,6 +261,61 @@ impl BaleAuth {
     }
 }
 
+
+/// Persistent-per-process device id. Web client stores a UUID in
+/// localStorage and sends its UTF-8 bytes as device_hash (36
+/// bytes), not 16 random bytes. BALE_DEVICE_ID overrides.
+fn device_id() -> String {
+    use std::sync::OnceLock;
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        std::env::var("BALE_DEVICE_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                let mut b = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut b);
+                b[6] = (b[6] & 0x0f) | 0x40;
+                b[8] = (b[8] & 0x3f) | 0x80;
+                format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]
+                )
+            })
+    }).clone()
+}
+
+/// Normalize to international digits as web client sends
+/// (98912…): 09… -> 989…, 9… -> 989…, 0098… -> 98….
+pub fn normalize_phone(phone: &str) -> i64 {
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    let norm = if let Some(rest) = digits.strip_prefix("0098") {
+        format!("98{rest}")
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        format!("98{rest}")
+    } else if digits.starts_with('9') && digits.len() == 10 {
+        format!("98{digits}")
+    } else {
+        digits
+    };
+    norm.parse::<i64>().unwrap_or(0)
+}
+
+/// Exact web-client StartPhoneAuth payload: preferredLanguages
+/// empty (field 7 omitted), timeZone/imeiList omitted, options
+/// packed field 10.
+fn build_start_phone_auth_payload(phone: &str, device_id: &str) -> Vec<u8> {
+    ProtoWriter::new()
+        .int64 (1, normalize_phone(phone))
+        .int32 (2, AUTH_APP_ID)
+        .string(3, AUTH_API_KEY)
+        .bytes (4, device_id.as_bytes())
+        .string(5, CLIENT_LABEL)
+        .int32 (9, SENDCODE_DEFAULT)
+        .bytes (10, &AUTH_OPTIONS)
+        .build()
+}
+
 impl Default for BaleAuth {
     fn default() -> Self { Self::new() }
 }
@@ -342,6 +392,37 @@ mod tests {
         let r = decode_start_phone_auth(&buf).unwrap();
         assert_eq!(r.transaction_hash, "abc-tx-hash");
         assert!(r.is_registered);
+    }
+
+    #[test]
+    fn normalize_phone_forms() {
+        assert_eq!(normalize_phone("+989991903065"), 989991903065);
+        assert_eq!(normalize_phone("09991903065"), 989991903065);
+        assert_eq!(normalize_phone("9991903065"), 989991903065);
+        assert_eq!(normalize_phone("00989991903065"), 989991903065);
+    }
+
+    #[test]
+    fn start_payload_matches_web_client() {
+        let buf = build_start_phone_auth_payload("09991903065", "123e4567-e89b-42d3-a456-426614174000");
+        let mut r = ProtoReader::new(&buf);
+        let mut fields = Vec::new();
+        while r.has_more() {
+            let (f, w) = r.tag().unwrap();
+            fields.push(f);
+            match f {
+                1 => assert_eq!(r.varint().unwrap(), 989991903065),
+                2 => assert_eq!(r.varint().unwrap(), 4),
+                3 => assert_eq!(r.string().unwrap(), AUTH_API_KEY),
+                4 => assert_eq!(r.bytes().unwrap(), b"123e4567-e89b-42d3-a456-426614174000"),
+                5 => assert_eq!(r.string().unwrap(), "chrome_131.0.0.0, linux"),
+                9 => assert_eq!(r.varint().unwrap(), 1),
+                10 => assert_eq!(r.bytes().unwrap(), &[0, 1]),
+                _ => panic!("unexpected field {f}"),
+            }
+            let _ = w;
+        }
+        assert_eq!(fields, vec![1, 2, 3, 4, 5, 9, 10]);
     }
 
     #[test]
